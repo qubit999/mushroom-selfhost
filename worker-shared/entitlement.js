@@ -23,9 +23,16 @@ export const LICENSE_RECHECK_SECONDS = 7 * 24 * 60 * 60;
 /// Grace past a sandbox subscription's expiry. See `verifyAppSubscription`.
 const SANDBOX_SLACK_SECONDS = 24 * 60 * 60;
 
-/// When an App Store buyer's entitlement runs out: `null` for forever, or "lapsed" for "not
-/// grandfathered". "lapsed" isn't a refusal by itself: `activateDevice` then looks for a live
-/// StoreKit subscription or a redeemed website membership.
+/// Friends and file sharing come with every purchase for its first month (roadmap item 10). Never charged, nothing
+/// taken up front: after it, sending and sharing ask for the membership.
+export const INCLUDED_MONTH_SECONDS = 30 * 24 * 60 * 60;
+
+/// The day the included month shipped. A purchase between the cutover and this day counts from here, so the few who
+/// bought in that gap get their month too. A date after the real deploy only makes those months a little later.
+export const INCLUDED_MONTH_SINCE = Date.UTC(2026, 10, 23) / 1000;
+
+/// When a one-time purchase (Gumroad or App Store) stops carrying the membership features: `null` for forever, a
+/// horizon while its included month runs, or "lapsed" after.
 ///
 /// Buyers before ENTITLEMENT_CUTOVER are grandfathered forever, as App Store Review Guideline
 /// 3.1.2(a) requires: "you should not take away the primary functionality existing users have
@@ -35,16 +42,37 @@ const SANDBOX_SLACK_SECONDS = 24 * 60 * 60;
 /// lets the switch be a later config edit, and gives self-hosters (who set nothing) an install
 /// that never expires.
 ///
-/// A missing `originalPurchaseMs` counts as pre-cutover. Apple marks it optional, and reading
-/// absence as "bought recently" would lock an old buyer out, exactly what 3.1.2(a) forbids.
-export function appStoreEntitlement(originalPurchaseMs, env) {
+/// A missing purchase date counts as pre-cutover. Apple marks `originalPurchaseDate` optional and Gumroad has
+/// omitted fields before; reading absence as "bought recently" would lock an old buyer out, exactly what 3.1.2(a)
+/// forbids.
+///
+/// The month counts from the purchase, not from a first activation, so both Workers reach the same date with no
+/// state of their own and a reinstall can't restart it. Each answer is capped at one recheck window, like a
+/// membership's, so the client comes back and the last week ends on the day.
+export function purchaseEntitlement(purchasedMs, env, at = now()) {
   const cutover = Number(env.ENTITLEMENT_CUTOVER ?? 0);
   if (!Number.isFinite(cutover) || cutover <= 0) return null;
   // `Number.isFinite`, not `=== null`: a caller forwarding Apple's optional
   // `originalPurchaseDate` as `undefined` would get NaN, `NaN < cutover` is false, and the answer
   // would be "lapsed", the 3.1.2(a) outcome above. Anything not a real number is pre-cutover.
-  if (!Number.isFinite(originalPurchaseMs)) return null;
-  return Math.floor(originalPurchaseMs / 1000) < cutover ? null : "lapsed";
+  if (!Number.isFinite(purchasedMs)) return null;
+  const purchased = Math.floor(purchasedMs / 1000);
+  if (purchased < cutover) return null;
+  const ends = Math.max(purchased, INCLUDED_MONTH_SINCE) + INCLUDED_MONTH_SECONDS;
+  return ends > at ? Math.min(at + LICENSE_RECHECK_SECONDS, ends) : "lapsed";
+}
+
+/// The last day of a purchase's included month, while it runs, else null. For the app to show; access itself is
+/// `purchaseEntitlement`'s horizon, rechecked weekly.
+export function includedMonthEnds(purchasedMs, env, at = now()) {
+  if (typeof purchaseEntitlement(purchasedMs, env, at) !== "number") return null;
+  return Math.max(Math.floor(purchasedMs / 1000), INCLUDED_MONTH_SINCE) + INCLUDED_MONTH_SECONDS;
+}
+
+/// The App Store side of `purchaseEntitlement`. "lapsed" isn't a refusal by itself: `activateDevice` then looks for
+/// a live StoreKit subscription or a redeemed website membership.
+export function appStoreEntitlement(originalPurchaseMs, env, at = now()) {
+  return purchaseEntitlement(originalPurchaseMs, env, at);
 }
 
 /// Whether this deployment means to gate on the cutover but has lost the var.

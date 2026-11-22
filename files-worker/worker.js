@@ -216,7 +216,7 @@ async function verifyLicense(key, env) {
 }
 
 async function verifyLicenseAgainst(key, productID, env) {
-  const verdict = (status, saleID = null, entitledUntil = null) => ({ status, saleID, entitledUntil });
+  const verdict = (status, saleID = null, entitledUntil = null, included = null) => ({ status, saleID, entitledUntil, included });
 
   let response;
   try {
@@ -260,20 +260,13 @@ async function verifyLicenseAgainst(key, productID, env) {
   // This also grandfathers a self-hosted box on purpose: `installOfflineGumroad` synthesises a
   // purchase with no subscription_id, so an air-gapped install entitles itself.
   if (typeof purchase.subscription_id !== "string") {
-    // One-time purchase: entitled forever only if it predates the cutover. Otherwise anyone
-    // could buy the app once and keep Spore Storage for less than four months of membership,
-    // and the one-time listing itself says "File sharing and Friends stay off in that version".
-    //
-    // Same cutover and 0-means-grandfather-everyone default as the App Store path. A missing or
-    // unparseable date counts as pre-cutover: wrongly refusing an old buyer breaks something
-    // they paid for, wrongly admitting one costs a little hosting.
-    const cutover = Number(env.ENTITLEMENT_CUTOVER ?? 0);
-    if (!Number.isFinite(cutover) || cutover <= 0) return verdict("active", saleID, null);
+    // One-time purchase: entitled forever if it predates the cutover, else for its included month. Otherwise anyone
+    // could buy the app once and keep Spore Storage for less than four months of membership.
+    // Same rule as the App Store path, in worker-shared/entitlement.js.
     const soldMs = Date.parse(purchase.sale_timestamp ?? purchase.created_at ?? "");
-    if (!Number.isFinite(soldMs)) return verdict("active", saleID, null);
-    return Math.floor(soldMs / 1000) < cutover
-      ? verdict("active", saleID, null)
-      : verdict("lapsed", saleID);
+    const until = purchaseEntitlement(soldMs, env);
+    if (until === "lapsed") return verdict("lapsed", saleID);
+    return verdict("active", saleID, until, includedMonthEnds(soldMs, env));
   }
 
   // `subscription_cancelled_at` is ignored on purpose: Gumroad sets it on cancel while the paid
@@ -297,7 +290,7 @@ import { APPSTORE_BUNDLE_ID, APPLE_ROOT_CA_G3, APPLE_ROOT_CA_G2 } from "../worke
 // The entitlement rules are shared for the same reason: the workers gate different features on
 // one membership, so a rule that differs between them keeps one feature and drops the other.
 import { clientBucket } from "../worker-shared/client-bucket.js";
-import { LICENSE_RECHECK_SECONDS, appStoreEntitlement, verifyAppSubscription,
+import { LICENSE_RECHECK_SECONDS, appStoreEntitlement, purchaseEntitlement, includedMonthEnds, verifyAppSubscription,
          entitlementMisconfigured,
          SETAPP_RECHECK_SECONDS, setappMisconfigured, verifySetappAccess }
   from "../worker-shared/entitlement.js";
@@ -603,6 +596,8 @@ async function activateDevice(request, env) {
   let source;
   // NULL means entitled forever: any path that doesn't set a horizon is grandfathered.
   let entitledUntil = null;
+  // The included month's last day, for the app to show (`includedMonthEnds`); only on a purchase still inside it.
+  let includedUntil = null;
   // How many Macs this row may keep once written. The redeem and Gumroad branches lower it, so
   // one sale means five devices in total, not five per Apple Account (see `saleSeatBudget` and
   // the eviction). Setapp counts devices itself.
@@ -621,6 +616,7 @@ async function activateDevice(request, env) {
     hash = await appStoreHash(appTransactionID);
     source = "appstore";
     entitledUntil = appStoreEntitlement(originalPurchaseMs, env);
+    includedUntil = includedMonthEnds(originalPurchaseMs, env);
     // "lapsed" here only means "bought after the cutover", not yet a refusal: a live
     // subscription is the other way in. Grandfathered buyers never get here.
     if (entitledUntil === "lapsed") {
@@ -643,7 +639,7 @@ async function activateDevice(request, env) {
         // back `active` with a null horizon, which the upsert's once-forever CASE would pin as
         // permanent, on unlimited App Store accounts, spending no seat. Null here means "not a
         // membership".
-        if (redeemed.status !== "active" || redeemed.entitledUntil === null) {
+        if (redeemed.status !== "active" || redeemed.entitledUntil === null || redeemed.included) {
           // Only now is missing product-id config fatal: it must not preempt a good website
           // membership.
           if (sub.status === "unconfigured") return fail(503, "appstore_unconfigured");
@@ -686,7 +682,7 @@ async function activateDevice(request, env) {
     entitledUntil = stamp + SETAPP_RECHECK_SECONDS;
     // No seat budget: Setapp counts devices itself, per purchase.
   } else {
-    const { status: verdict, saleID: gumroadSaleID, entitledUntil: until } = await verifyLicense(key, env);
+    const { status: verdict, saleID: gumroadSaleID, entitledUntil: until, included } = await verifyLicense(key, env);
     // Fail closed here, and only here. The app's licence gate fails open (CLAUDE.md §12) and an
     // issued token keeps working while Gumroad is down (see requireLicense), but a new token
     // without a check would make "Gumroad is unreachable" a free pass into the bucket.
@@ -697,6 +693,7 @@ async function activateDevice(request, env) {
     saleID = gumroadSaleID;
     source = "gumroad";
     entitledUntil = until;
+    includedUntil = included;
 
     // A real key whose membership stopped. Not "revoked": nothing was refunded, so the row keeps
     // its status and the app its key, and paying again makes the next activation just work.
@@ -812,7 +809,7 @@ async function activateDevice(request, env) {
 
   // The limits travel with the token so the app shows "up to 95 MB" from the server's answer,
   // and changing a limit needs no app release.
-  return reply(201, { device_id: id, token, limits: limits() });
+  return reply(201, { device_id: id, token, limits: limits(), ...(includedUntil ? { included_until: includedUntil } : {}) });
 }
 
 const limits = () => ({
