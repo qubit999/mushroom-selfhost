@@ -55,6 +55,12 @@ const RETENTION_SWEEP_MS = 24 * 60 * 60 * 1000;
 // Stored ciphertext per sender, a few thousand full-length messages. Generous for a person,
 // and the whole friend list at this size still fits a Durable Object.
 const MAX_STORED_CHARS_PER_PEER = 64 * 1024 * 1024;
+// What a row costs beyond its ciphertext (id, peer, index entries), charged against the cap above.
+// Without it a flood of one-character messages never reaches the cap: millions of rows, and a
+// slower SUM on every deliver.
+const STORED_ROW_OVERHEAD_CHARS = 256;
+// Marks a `rate:` object, so its alarm only expires counters. See `armRateExpiry`.
+const RATE_OBJECT_KEY = "rate_object";
 const INVITE_TTL_SECONDS = 24 * 60 * 60;
 const INVITES_PER_DAY = 20;
 const MESSAGES_PER_MINUTE = 60;
@@ -302,7 +308,7 @@ import { APPSTORE_BUNDLE_ID, APPLE_ROOT_CA_G3, APPLE_ROOT_CA_G2 } from "../worke
 // one membership, so a rule that differs between them keeps one feature and drops the other.
 import { clientBucket } from "../worker-shared/client-bucket.js";
 import { LICENSE_RECHECK_SECONDS, appStoreEntitlement, purchaseEntitlement, includedMonthEnds, verifyAppSubscription,
-         entitlementMisconfigured,
+         entitlementMisconfigured, sandboxPurchaseMs,
          SETAPP_RECHECK_SECONDS, setappMisconfigured, verifySetappAccess }
   from "../worker-shared/entitlement.js";
 
@@ -370,6 +376,18 @@ async function saleSeatBudget(env, saleID, hash) {
   ).bind(saleID, hash).first();
   const taken = seats?.n ?? 0;
   return taken >= MAX_DEVICES_PER_LICENSE ? null : MAX_DEVICES_PER_LICENSE - taken;
+}
+
+/// The same count after the insert, across every hash of the sale. `saleSeatBudget` reads before
+/// the insert, so Apple Accounts redeeming one sale at the same moment each saw a free seat; over
+/// the cap, the newest device gives its seat back. A hash with no sale id matches nothing.
+async function saleOverSeats(env, hash) {
+  const seats = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM devices d JOIN licenses l ON l.license_hash = d.license_hash " +
+    "WHERE l.gumroad_sale_id = (SELECT gumroad_sale_id FROM licenses WHERE license_hash = ?) " +
+    "AND d.revoked_at IS NULL"
+  ).bind(hash).first();
+  return (seats?.n ?? 0) > MAX_DEVICES_PER_LICENSE;
 }
 
 /// May a credential that verified as this hash enrol on this box?
@@ -463,10 +481,8 @@ async function verifyAppTransaction(jws, env) {
       // The verifier already checked bundleId. `appTransactionId` is what we need and it's
       // optional in the model; without it there's no identity.
       if (typeof tx.appTransactionId === "string" && tx.appTransactionId) {
-        // A sandbox AppTransaction (verifier 1) is never grandfathered: TestFlight hands them out
-        // free, and one dated before the cutover would otherwise be a lifetime entitlement.
-        // App Review is unaffected; it already buys after the cutover.
-        const bought = index > 0 ? Date.now()
+        // Sandbox (verifier 1): see sandboxPurchaseMs.
+        const bought = index > 0 ? sandboxPurchaseMs(tx.originalPurchaseDate, env)
           : typeof tx.originalPurchaseDate === "number" ? tx.originalPurchaseDate : null;
         return verdict("active", tx.appTransactionId, bought);
       }
@@ -1005,6 +1021,11 @@ async function activateDevice(request, env) {
       .catch(() => {});
   }
 
+  if (await saleOverSeats(env, hash)) {
+    await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").bind(stamp, id).run();
+    return fail(403, "seat_limit");
+  }
+
   return reply(201, { device_id: id, identity_id: identityID, token, limits: limits(), ...(includedUntil ? { included_until: includedUntil } : {}) });
 }
 
@@ -1053,6 +1074,7 @@ async function listDevices(env, auth) {
 /// Scoped to the caller's `license_hash`, like the reclaim in `activateDevice`, or this would
 /// sign out any device whose id you could guess or observe.
 async function revokeDevice(request, env, auth) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try {
     body = objectBody(await request.json());
@@ -1132,6 +1154,7 @@ async function createInvite(env, auth) {
 }
 
 async function acceptInvite(request, env, auth) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try {
     body = objectBody(await request.json());
@@ -1220,6 +1243,7 @@ async function friendAction(env, auth, peerID, action) {
 }
 
 const registerPush = async (request, env, auth) => {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try {
     body = objectBody(await request.json());
@@ -1477,9 +1501,11 @@ export class UserInbox {
                      || this.one("SELECT 1 AS x FROM messages LIMIT 1")),
       });
       // Counter only, for `throttle` on routes with no inbox; touches nothing else here.
-      case "/rate":
-        return (await this.allow(body.bucket, body.limit, body.window))
-          ? reply(200, {}) : fail(429, "rate_limited");
+      case "/rate": {
+        const allowed = await this.allow(body.bucket, body.limit, body.window);
+        await this.armRateExpiry();
+        return allowed ? reply(200, {}) : fail(429, "rate_limited");
+      }
       default: return fail(404, "not_found");
     }
   }
@@ -1567,8 +1593,12 @@ export class UserInbox {
     const stamp = now();
     // A ceiling per sender on what sits here. The send rate alone lets one friend store ~1.8 GB
     // a day for 30 days, past the object's storage limit, and then nobody's messages land.
-    const held = this.one("SELECT COALESCE(SUM(length(ciphertext)), 0) AS n FROM messages WHERE peer = ?", from);
-    if ((held?.n ?? 0) + String(ciphertext).length > MAX_STORED_CHARS_PER_PEER) {
+    // ponytail: a SUM over the sender's rows on each deliver, bounded to ~260k rows by the overhead.
+    // Keep a running total in storage if it ever shows up in CPU time.
+    const held = this.one(
+      "SELECT COALESCE(SUM(length(ciphertext)), 0) + COUNT(*) * ? AS n FROM messages WHERE peer = ?",
+      STORED_ROW_OVERHEAD_CHARS, from);
+    if ((held?.n ?? 0) + String(ciphertext).length + STORED_ROW_OVERHEAD_CHARS > MAX_STORED_CHARS_PER_PEER) {
       return fail(507, "inbox_full");
     }
     // Retention runs here and on the inbox's own alarm (`armRetention`), not on a cron: Durable
@@ -2035,6 +2065,7 @@ export class UserInbox {
   /// drops its ciphertext. Retention on `deliver` alone kept an abandoned inbox's messages, and
   /// its share of the disk, forever.
   async alarm() {
+    if ((await this.ctx.storage.get(RATE_OBJECT_KEY)) !== undefined) return this.expireRates();
     this.sql.exec("DELETE FROM messages WHERE created_at < ?", now() - RETENTION_SECONDS);
     await this.pushAlarm();
     await this.armRetention();
@@ -2168,12 +2199,33 @@ export class UserInbox {
     const window = Math.floor(Date.now() / 1000 / windowSeconds);
     const state = (await this.ctx.storage.get(key)) ?? { window: 0, count: 0 };
     if (state.window !== window) {
-      await this.ctx.storage.put(key, { window, count: 1 });
+      await this.ctx.storage.put(key, { window, count: 1, until: (window + 1) * windowSeconds * 1000 });
       return true;
     }
     if (state.count >= limit) return false;
-    await this.ctx.storage.put(key, { window, count: state.count + 1 });
+    await this.ctx.storage.put(key, { ...state, count: state.count + 1 });
     return true;
+  }
+
+  /// A `rate:` object (see `throttle`) exists only for its counters, and one per client network
+  /// would otherwise stay on disk forever. Its alarm drops the counters once their window is over,
+  /// and the object with them. Marked by a key, not the name: inboxes never call `/rate`, and their
+  /// alarm slot belongs to push and retention.
+  async armRateExpiry() {
+    await this.ctx.storage.put(RATE_OBJECT_KEY, true);
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(await this.nextRateExpiry());
+  }
+
+  async nextRateExpiry() {
+    const untils = [...(await this.ctx.storage.list({ prefix: "rate:" })).values()].map((s) => s.until ?? 0);
+    return Math.max(Date.now(), ...untils);
+  }
+
+  async expireRates() {
+    const entries = await this.ctx.storage.list({ prefix: "rate:" });
+    // A counter without `until` predates it and is past its window by now.
+    if ([...entries.values()].every((s) => (s.until ?? 0) <= Date.now())) return this.ctx.storage.deleteAll();
+    await this.ctx.storage.setAlarm(await this.nextRateExpiry());
   }
 
   /// Our own identity, which is the DO's name. Cached because every send needs it.
@@ -2210,6 +2262,7 @@ function adminOK(request, env) {
 /// `stillAuthorized` isn't enough: a client that sends nothing keeps receiving until the
 /// next frame goes out to it.
 async function adminBlockLicense(request, env) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try { body = objectBody(await request.json()); } catch { return fail(400, "bad_request"); }
   const hash = String(body.license_hash ?? "");

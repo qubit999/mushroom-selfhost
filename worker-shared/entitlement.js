@@ -75,6 +75,15 @@ export function appStoreEntitlement(originalPurchaseMs, env, at = now()) {
   return purchaseEntitlement(originalPurchaseMs, env, at);
 }
 
+/// The purchase date a Sandbox AppTransaction counts from. TestFlight hands these out free, so one is never
+/// grandfathered: the date is pulled up to the cutover. It stays the receipt's own date otherwise, never the time of
+/// the request, or every activation would start a fresh included month and a replayed receipt would never lapse.
+/// App Review still gets its month, counted from its sandbox purchase.
+export function sandboxPurchaseMs(originalPurchaseDate, env) {
+  const cutoverMs = Math.max(0, Number(env.ENTITLEMENT_CUTOVER ?? 0) || 0) * 1000;
+  return Math.max(Number.isFinite(originalPurchaseDate) ? originalPurchaseDate : 0, cutoverMs);
+}
+
 /// Whether this deployment means to gate on the cutover but has lost the var.
 ///
 /// `wrangler deploy` replaces `vars` wholesale and `ENTITLEMENT_CUTOVER` ships commented out, so

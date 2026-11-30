@@ -291,7 +291,7 @@ import { APPSTORE_BUNDLE_ID, APPLE_ROOT_CA_G3, APPLE_ROOT_CA_G2 } from "../worke
 // one membership, so a rule that differs between them keeps one feature and drops the other.
 import { clientBucket } from "../worker-shared/client-bucket.js";
 import { LICENSE_RECHECK_SECONDS, appStoreEntitlement, purchaseEntitlement, includedMonthEnds, verifyAppSubscription,
-         entitlementMisconfigured,
+         entitlementMisconfigured, sandboxPurchaseMs,
          SETAPP_RECHECK_SECONDS, setappMisconfigured, verifySetappAccess }
   from "../worker-shared/entitlement.js";
 
@@ -334,6 +334,18 @@ async function saleSeatBudget(env, saleID, hash) {
   ).bind(saleID, hash).first();
   const taken = seats?.n ?? 0;
   return taken >= MAX_DEVICES_PER_LICENSE ? null : MAX_DEVICES_PER_LICENSE - taken;
+}
+
+/// The same count after the insert, across every hash of the sale. `saleSeatBudget` reads before
+/// the insert, so Apple Accounts redeeming one sale at the same moment each saw a free seat; over
+/// the cap, the newest device gives its seat back. A hash with no sale id matches nothing.
+async function saleOverSeats(env, hash) {
+  const seats = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM devices d JOIN licenses l ON l.license_hash = d.license_hash " +
+    "WHERE l.gumroad_sale_id = (SELECT gumroad_sale_id FROM licenses WHERE license_hash = ?) " +
+    "AND d.revoked_at IS NULL"
+  ).bind(hash).first();
+  return (seats?.n ?? 0) > MAX_DEVICES_PER_LICENSE;
 }
 
 /// May a credential that verified as this hash enrol on this box?
@@ -424,10 +436,8 @@ async function verifyAppTransaction(jws, env) {
       if (typeof tx.appTransactionId === "string" && tx.appTransactionId) {
         // Ms since epoch when this Apple Account first bought the app. Optional, and null must
         // never read as "bought recently": see appStoreEntitlement.
-        // A sandbox AppTransaction (verifier 1) is never grandfathered: TestFlight hands them out
-        // free, and one dated before the cutover would otherwise be a lifetime entitlement.
-        // App Review is unaffected; it already buys after the cutover.
-        const bought = index > 0 ? Date.now()
+        // Sandbox (verifier 1): see sandboxPurchaseMs.
+        const bought = index > 0 ? sandboxPurchaseMs(tx.originalPurchaseDate, env)
           : typeof tx.originalPurchaseDate === "number" ? tx.originalPurchaseDate : null;
         return verdict("active", tx.appTransactionId, bought);
       }
@@ -805,6 +815,11 @@ async function activateDevice(request, env) {
   ).bind(hash, id).all();
   for (const device of (live.results ?? []).slice(deviceBudget - 1)) {
     await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").bind(stamp, device.id).run();
+  }
+
+  if (await saleOverSeats(env, hash)) {
+    await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").bind(stamp, id).run();
+    return fail(403, "seat_limit");
   }
 
   // The limits travel with the token so the app shows "up to 95 MB" from the server's answer,
@@ -1332,6 +1347,9 @@ async function deleteFile(env, auth, id) {
   await env.FILES.delete(`f/${id}`);
   await env.DB.prepare("UPDATE files SET state = 'deleted', deleted_at = ?, name = NULL WHERE id = ?")
     .bind(now(), id).run();
+  // Again: an upload that finished between the two lines above wrote its bytes and marked the row
+  // ready, and the UPDATE then buried them where no quota or sweep looks.
+  await env.FILES.delete(`f/${id}`);
   return reply(200, {});
 }
 
@@ -1516,7 +1534,7 @@ async function notifyOwner(env, r) {
   // free text above the commands could carry a convincing fake "File id" or curl block naming
   // someone else's licence. Every line of theirs starts with "> ", so nothing they write can
   // pass for ours.
-  const quoted = (text) => String(text ?? "").split(/\r?\n/).map((line) => `> ${line}`).join("\n");
+  const quoted = (text) => String(text ?? "").split(/\r\n|\r|\n/).map((line) => `> ${line}`).join("\n");
   const lines = [
     `Reason:    ${r.reason}`,
     `Reported:  ${when}`,
@@ -1583,9 +1601,12 @@ async function purgeFile(env, id) {
   await env.DB.prepare(
     "UPDATE files SET state = 'deleted', deleted_at = ?, name = NULL WHERE id = ?"
   ).bind(now(), id).run();
+  // Again, for an upload that landed in between; see `deleteFile`.
+  await env.FILES.delete(`f/${id}`).catch(() => {});
 }
 
 async function adminDeleteFile(request, env) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try { body = objectBody(await request.json()); } catch { return fail(400, "bad_request"); }
   const id = String(body.file_id ?? "");
@@ -1601,6 +1622,7 @@ async function adminDeleteFile(request, env) {
 /// Blocks file sharing for this licence, nothing else; the app keeps working. Disabling the
 /// purchase is a separate act in Gumroad, using the sale id in the report email.
 async function adminBlockLicense(request, env) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
   let body;
   try { body = objectBody(await request.json()); } catch { return fail(400, "bad_request"); }
   const hash = String(body.license_hash ?? "");
@@ -1654,6 +1676,8 @@ async function sweep(env) {
     await env.DB.prepare(
       `UPDATE files SET state = 'expired', name = NULL WHERE id IN (${holes})`
     ).bind(...ids).run();
+    // Again, for a slow pending upload that finished in between; see `deleteFile`.
+    await env.FILES.delete(ids.map((id) => `f/${id}`));
   }
 
   await env.DB.prepare(

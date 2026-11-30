@@ -7,7 +7,7 @@
 
 import {
   INCLUDED_MONTH_SECONDS, INCLUDED_MONTH_SINCE, LICENSE_RECHECK_SECONDS, appStoreEntitlement, includedMonthEnds,
-  purchaseEntitlement,
+  purchaseEntitlement, sandboxPurchaseMs,
 } from "./entitlement.js";
 
 let pass = 0;
@@ -52,6 +52,16 @@ for (const at of [bought, bought + 10 * DAY, bought + 29 * DAY]) {
   const h = purchaseEntitlement(ms(bought), env, at);
   eq(typeof h === "number" && h > at, true, `a live horizon is a future number (day ${(at - bought) / DAY})`);
 }
+
+// Sandbox (TestFlight, App Review): never grandfathered, and the month counts from the receipt, not the request.
+eq(sandboxPurchaseMs(ms(cutover - 400 * DAY), env), ms(cutover), "an old sandbox receipt is pulled up to the cutover");
+eq(sandboxPurchaseMs(undefined, env), ms(cutover), "an undated sandbox receipt counts from the cutover, never now");
+eq(sandboxPurchaseMs(ms(bought), env), ms(bought), "a recent one keeps its own date");
+eq(purchaseEntitlement(sandboxPurchaseMs(ms(bought), env), env, bought + INCLUDED_MONTH_SECONDS), "lapsed",
+  "a replayed sandbox receipt lapses after its month");
+eq(purchaseEntitlement(sandboxPurchaseMs(undefined, env), env, INCLUDED_MONTH_SINCE + INCLUDED_MONTH_SECONDS), "lapsed",
+  "and so does an undated one");
+eq(purchaseEntitlement(sandboxPurchaseMs(ms(bought), {}), {}, bought), null, "self-hosted: still everyone");
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
