@@ -1,5 +1,7 @@
 # Running Mushroom on your own hardware
 
+[![Maintainer status](https://www.getmushroom.app/badge/qubit999/mushroom-selfhost.svg)](https://www.getmushroom.app/badge)
+
 Mushroom's two servers, on a Linux box you own, with nothing in the path that belongs to us.
 
 This is the stronger of the two self-hosting options. The other one runs the same servers in your
