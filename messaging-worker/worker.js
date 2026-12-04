@@ -1016,6 +1016,7 @@ async function activateDevice(request, env) {
   // token with a frozen `last_acked_seq` and is pushed to under an id the Mac no longer uses.
   const priorID = typeof body.device_id === "string" ? body.device_id.slice(0, 64) : null;
   let carriedPQKeyID = null;
+  let priorInbox = null;
   if (priorID) {
     const prior = await env.DB.prepare(
       "SELECT identity_id, pq_key_id FROM devices WHERE id = ? AND license_hash = ? AND revoked_at IS NULL"
@@ -1026,8 +1027,7 @@ async function activateDevice(request, env) {
     if (prior) {
       await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?")
         .bind(stamp, priorID).run();
-      await inboxCall(env, prior.identity_id, "/devices/remove", { device: priorID })
-        .catch(() => {});
+      priorInbox = prior.identity_id;
     }
   }
 
@@ -1041,6 +1041,14 @@ async function activateDevice(request, env) {
     "INSERT INTO devices (id, identity_id, license_hash, token_hash, name, created_at, last_seen_at, pq_key_id) " +
     "VALUES (?,?,?,?,?,?,?,?)"
   ).bind(id, identityID, hash, await sha256Hex(token), name, stamp, stamp, carriedPQKeyID).run();
+
+  // The previous row leaves the inbox. On the same identity its ack position moves to the new id:
+  // a fresh row starts at 0, `syncFrom` clamps to it, and the first catch-up replayed 30 days,
+  // bringing back every conversation the person had cleared.
+  if (priorInbox) {
+    await inboxCall(env, priorInbox, priorInbox === identityID ? "/devices/replace" : "/devices/remove",
+                    { device: priorID, with: id }).catch(() => {});
+  }
 
   // Past the cap, evict the least-recently-seen Mac rather than refuse: a 409 would strand
   // someone who reinstalled twice, and the evicted Mac re-activates on its next 401. Scoped to
@@ -1493,7 +1501,16 @@ export class UserInbox {
   /// Every live socket, or only those belonging to one device.
   sockets() { return this.ctx.getWebSockets(); }
 
-  async send(frame) {
+  /// In call order. `stillAuthorized` can await D1 with the input gate open, so two delivers
+  /// could pass each other, and an N+1 that arrived first was acked past an N the client then
+  /// failed to keep. `deliver` calls this right after its insert, so call order is seq order.
+  send(frame) {
+    const run = (this.outbox ?? Promise.resolve()).then(() => this.sendNow(frame));
+    this.outbox = run.catch(() => {});
+    return run;
+  }
+
+  async sendNow(frame) {
     const text = JSON.stringify(frame);
     for (const socket of this.sockets()) {
       // Outbound too. A client that never sends a frame never meets the inbound check, and would
@@ -1540,6 +1557,7 @@ export class UserInbox {
       // and a stale row's `last_acked_seq` can never advance (acks are keyed on the live
       // socket's device id), so it would push every message to a Mac that's acking normally.
       case "/devices/remove": return this.removeDevice(body.device);
+      case "/devices/replace": return this.replaceDevice(body.device, body.with);
       case "/occupied": return reply(200, {
         occupied: !!(this.one("SELECT 1 AS x FROM friends LIMIT 1")
                      || this.one("SELECT 1 AS x FROM messages LIMIT 1")),
@@ -1757,6 +1775,17 @@ export class UserInbox {
                   { peer: this.identity(), online: true }).catch(() => {}));
     }
     return reply(200, {});
+  }
+
+  /// A re-activated device under its new id, keeping how far it had acked.
+  async replaceDevice(device, replacement) {
+    if (!device || !replacement) return fail(400, "bad_request");
+    this.sql.exec(
+      "INSERT INTO devices (device_id, last_acked_seq, updated_at) " +
+      "SELECT ?, last_acked_seq, ? FROM devices WHERE device_id = ? " +
+      "ON CONFLICT(device_id) DO UPDATE SET last_acked_seq = MAX(devices.last_acked_seq, excluded.last_acked_seq)",
+      replacement, now(), device);
+    return this.removeDevice(device);
   }
 
   async removeDevice(device) {

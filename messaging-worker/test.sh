@@ -369,6 +369,51 @@ d1 "UPDATE devices SET revoked_at = NULL WHERE id = 'dev-bob';"
 # rate-limit block below cares about.
 want "bob is restored for later runs"       "200" "$(status "${B[@]}" -o /dev/null "$BASE/v1/friends")"
 
+# The weekly re-activation moves a device to a new id. Its inbox row has to carry the ack along:
+# a fresh row starts at 0, `syncFrom` clamps to it, and the next catch-up replays 30 days.
+# No apostrophes in the node blocks: each is one single-quoted shell argument.
+if command -v node >/dev/null 2>&1; then
+  # Alice acks everything she holds (the socket suite left her a message).
+  node -e '
+    const [base, alice] = process.argv.slice(1);
+    const auth = { authorization: "Bearer " + alice };
+    setTimeout(() => process.exit(1), 5000).unref();
+    (async () => {
+      const sync = await (await fetch(base + "/v1/sync?after=0", { headers: auth })).json();
+      const ws = new WebSocket(base.replace(/^http/, "ws") + "/v1/connect", { headers: auth });
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ t: "ack", seq: Math.max(...sync.messages.map((m) => m.seq)) }));
+        setTimeout(() => process.exit(0), 300);
+      });
+    })();
+  ' "$BASE" "$ALICE_TOKEN" 2>/dev/null
+  status "${A[@]}" "$BASE/v1/sync?after=1000000" >/dev/null
+  want "alice has acked what she holds"       "0" "$(python3 -c 'import json; print(len(json.load(open("'"$BODY"'"))["messages"]))')"
+
+  status -X POST "${A[@]}" "$BASE/v1/link" >/dev/null
+  json='{"public_key":"'"$ALICE_KEY"'","device_name":"Alice Mac","link_code":"'"$(field code)"'","device_id":"dev-alice"}'
+  want "alice re-activates under a new id"    "201" "$(status -X POST -H 'content-type: application/json' -d "$json" "$BASE/v1/devices/activate")"
+  NEW_ALICE_TOKEN="$(field token)"
+  # Connecting creates the new id's inbox row; then a catch-up from her own cursor finds nothing.
+  replayed="$(node -e '
+    const [base, token] = process.argv.slice(1);
+    const auth = { authorization: "Bearer " + token };
+    const ws = new WebSocket(base.replace(/^http/, "ws") + "/v1/connect", { headers: auth });
+    ws.addEventListener("message", async () => {
+      ws.close();
+      const sync = await (await fetch(base + "/v1/sync?after=1000000", { headers: auth })).json();
+      console.log(sync.messages.length);
+      process.exit(0);
+    }, { once: true });
+    setTimeout(() => { console.log("timeout"); process.exit(0); }, 5000).unref();
+  ' "$BASE" "$NEW_ALICE_TOKEN" 2>/dev/null)"
+  want "and is not offered what she acked"    "0" "$replayed"
+  # Back to the seeded device, so later sections and runs see the same seats.
+  d1 "UPDATE devices SET revoked_at = $NOW WHERE token_hash = '$(sha "$NEW_ALICE_TOKEN")';"
+  d1 "INSERT OR REPLACE INTO devices (id, identity_id, license_hash, token_hash, name, created_at, last_seen_at) VALUES
+      ('dev-alice', '$ALICE_ID', '$LICENSE', '$(sha "$ALICE_TOKEN")', 'Alice Mac', $NOW, $NOW);"
+fi
+
 echo
 echo "setapp activation (inert until the vendor secrets exist)"
 
