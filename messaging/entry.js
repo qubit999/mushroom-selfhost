@@ -22,6 +22,7 @@ import m0004 from "../messaging-worker/migrations/0004_orphan_identity_cleanup.s
 import m0005 from "../messaging-worker/migrations/0005_license_source.sql";
 import m0006 from "../messaging-worker/migrations/0006_entitlement.sql";
 import m0007 from "../messaging-worker/migrations/0007_link_codes.sql";
+import m0008 from "../messaging-worker/migrations/0008_device_pq_key.sql";
 
 const MIGRATIONS = [
   ["0001_init.sql", m0001],
@@ -34,6 +35,7 @@ const MIGRATIONS = [
   ["0006_entitlement.sql", m0006],
   // The hourly sweep deletes from `link_codes`, so without this every sweep fails.
   ["0007_link_codes.sql", m0007],
+  ["0008_device_pq_key.sql", m0008],
 ];
 
 export class SqlStore extends SqlStoreBase {

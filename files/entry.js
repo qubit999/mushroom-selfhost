@@ -17,6 +17,7 @@ import m0002 from "../files-worker/migrations/0002_reports.sql";
 import m0003 from "../files-worker/migrations/0003_license_source.sql";
 import m0004 from "../files-worker/migrations/0004_throttle.sql";
 import m0005 from "../files-worker/migrations/0005_entitlement.sql";
+import m0006 from "../files-worker/migrations/0006_burn.sql";
 
 const MIGRATIONS = [
   ["0001_init.sql", m0001],
@@ -26,6 +27,7 @@ const MIGRATIONS = [
   // Adds `entitled_until`, which every authenticated query reads. Without it a self-hosted box
   // answers "no such column: entitled_until" to every request.
   ["0005_entitlement.sql", m0005],
+  ["0006_burn.sql", m0006],
 ];
 
 export class SqlStore extends SqlStoreBase {

@@ -301,6 +301,24 @@ else
 fi
 
 echo
+echo "post-quantum readiness"
+# One identity, two live devices: a box sealed to a key only one of them holds would be
+# unreadable on the other, so the identity is ready only once both report it.
+PQ=(-H "authorization: Bearer $BOB_TOKEN" -H 'content-type: application/json')
+status -X POST "${PQ[@]}" -d '{"key_id":"deadbeef"}' "$BASE/v1/devices/pq" >/dev/null
+want "a lone device that reports is ready"   "True" "$(field ready)"
+d1 "INSERT INTO devices (id, identity_id, license_hash, token_hash, name, created_at, last_seen_at) VALUES
+    ('dev-bob2', '$BOB_ID', '$LICENSE', '$(sha "bob-second-mac")', 'Bob Mac 2', $NOW, $NOW);"
+status -X POST "${PQ[@]}" -d '{"key_id":"deadbeef"}' "$BASE/v1/devices/pq" >/dev/null
+want "an unreported sibling makes it not ready" "False" "$(field ready)"
+d1 "UPDATE devices SET pq_key_id = 'deadbeef' WHERE id = 'dev-bob2';"
+status -X POST "${PQ[@]}" -d '{"key_id":"deadbeef"}' "$BASE/v1/devices/pq" >/dev/null
+want "ready once the sibling holds the key too" "True" "$(field ready)"
+d1 "UPDATE devices SET revoked_at = $NOW WHERE id = 'dev-bob2';"
+status -X POST "${PQ[@]}" -d '{}' "$BASE/v1/devices/pq" >/dev/null
+want "clearing the key is not ready"          "False" "$(field ready)"
+
+echo
 echo "device management"
 
 # Reads a field from the /v1/devices payload; `field()` only reaches top-level scalars.
@@ -422,6 +440,21 @@ want "and the refusal is bad_license"         "bad_license" "$(code)"
 status "${A[@]}" "$BASE/v1/devices" > /dev/null
 want "the phone is on the Mac's licence"      "1" \
   "$(python3 -c 'import json;print(sum(1 for d in json.load(open("'"$BODY"'"))["devices"] if d["name"]=="Phone"))')"
+
+# The weekly re-activation reclaims the same row under a new id. Its X-Wing key id has to come
+# along, or every reclaim drops the identity out of post-quantum until the app reports again.
+status -X POST -H "authorization: Bearer $PHONE_TOKEN" -H 'content-type: application/json' \
+  -d '{"key_id":"c0ffee00"}' "$BASE/v1/devices/pq" >/dev/null
+PHONE_DEVICE="$(d1_json "SELECT id FROM devices WHERE token_hash = '$(sha "$PHONE_TOKEN")';" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')"
+status -X POST "${A[@]}" "$BASE/v1/link" >/dev/null
+json='{"public_key":"'"$PHONE_KEY"'","device_name":"Phone","link_code":"'"$(field code)"'","device_id":"'"$PHONE_DEVICE"'"}'
+want "re-activating the same device succeeds" "201" "$(activate "$json")"
+# The reclaim revoked the old token; the lapse section below releases this phone with it.
+PHONE_TOKEN="$(field token)"
+want "and keeps its post-quantum key id"      "c0ffee00" \
+  "$(d1_json "SELECT pq_key_id FROM devices WHERE token_hash = '$(sha "$PHONE_TOKEN")';" |
+     python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["pq_key_id"])')"
 
 echo
 echo "a lapsed entitlement is told apart from a dead token"

@@ -255,6 +255,50 @@ async function main() {
   const accepted3 = await a.next("accepted");
   want("unblock restores delivery", "m3", accepted3.msg_id);
 
+  // ---------------------------------------------------------------- post-quantum
+  //
+  // A post-quantum box lands only once every device on the recipient's identity holds the key
+  // it was sealed to. Otherwise the sender hears `classic_only` and re-seals it classically, so a
+  // device that can't open X-Wing never stores a message it can't read.
+  const pqBox = (keyID) => Buffer.concat([Buffer.from("MF2"), Buffer.from(keyID, "hex"),
+                                          Buffer.alloc(1160, 7)]).toString("base64");
+  a.send({ t: "send", msg_id: "pq1", peer_id: await bobIdentity(), ciphertext: pqBox("deadbeef"),
+           sent_at: Math.floor(Date.now() / 1000) });
+  want("a post-quantum box to an unready identity is refused", "classic_only",
+       (await a.next("rejected")).code);
+
+  want("a malformed key id is refused", 400,
+       (await post(bobToken, "/v1/devices/pq", { key_id: "DEADBEEF" })).status);
+  want("reporting the only device's key makes the identity ready", true,
+       (await (await post(bobToken, "/v1/devices/pq", { key_id: "deadbeef" })).json()).ready);
+
+  a.send({ t: "send", msg_id: "pq2", peer_id: await bobIdentity(), ciphertext: pqBox("deadbeef"),
+           sent_at: Math.floor(Date.now() / 1000) });
+  want("then a box sealed to that key is accepted", "pq2", (await a.next("accepted")).msg_id);
+  // Earlier sections leave messages queued on Bob's socket; skip to this one.
+  let pqArrived;
+  do { pqArrived = (await b.next("message")).message; } while (pqArrived.msg_id !== "pq2");
+  want("and arrives untouched", pqBox("deadbeef"), pqArrived.ciphertext);
+
+  // The largest box the app can seal: 4,000 characters of four-byte UTF-8 plus the v2 overhead.
+  // The ciphertext and frame caps must both leave room for it.
+  const biggest = Buffer.concat([Buffer.from("MF2"), Buffer.from("deadbeef", "hex"),
+                                 Buffer.alloc(4000 * 4 + 1155 - 7, 7)]).toString("base64");
+  a.send({ t: "send", msg_id: "pqmax", peer_id: await bobIdentity(), ciphertext: biggest,
+           sent_at: Math.floor(Date.now() / 1000) });
+  want("a maximum-length post-quantum box fits", "pqmax", (await a.next("accepted")).msg_id);
+
+  a.send({ t: "send", msg_id: "pq3", peer_id: await bobIdentity(), ciphertext: pqBox("0badf00d"),
+           sent_at: Math.floor(Date.now() / 1000) });
+  want("a box sealed to some other key is still refused", "classic_only",
+       (await a.next("rejected")).code);
+
+  want("clearing the key reports not ready", false,
+       (await (await post(bobToken, "/v1/devices/pq", {})).json()).ready);
+  a.send({ t: "send", msg_id: "pq4", peer_id: await bobIdentity(), ciphertext: pqBox("deadbeef"),
+           sent_at: Math.floor(Date.now() / 1000) });
+  want("and post-quantum boxes are refused again", "classic_only", (await a.next("rejected")).code);
+
   // ---------------------------------------------------------------- forward compat
   a.send({ t: "reaction", emoji: "🍄" });
   a.send({ t: "ping" });

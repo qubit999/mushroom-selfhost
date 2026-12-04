@@ -31,6 +31,11 @@ const MAX_DEVICES_PER_LICENSE = 5;
 const MAX_NAME_CHARS = 120;
 const MAX_DEVICE_NAME_CHARS = 60;
 const PENDING_GRACE_SECONDS = 60 * 60;          // abandoned uploads
+// How long a claimed one-download file outlives its claim, so the download under way can
+// finish before the sweep deletes the object.
+const BURN_GRACE_SECONDS = 60 * 60;
+// A slow line still finishes: the grace stretches to the file's size at this rate.
+const BURN_MIN_BYTES_PER_SECOND = 20 * 1000;
 const TOMBSTONE_SECONDS = 7 * 24 * 60 * 60;     // keep the row so /f/ can say "expired"
 const CLEANUP_BATCH = 500;
 
@@ -914,16 +919,17 @@ async function createFile(request, env, auth) {
   const token = shareToken();
   const stamp = now();
   const expires = stamp + TTL_SECONDS;
+  const burn = body.burn === true ? 1 : 0;
 
   // The check above is for the error code; this is the enforcement. One statement, so parallel
   // creates can't all read the same usage and all insert: whichever lands past the cap inserts
   // nothing.
   const inserted = await env.DB.prepare(
-    "INSERT INTO files (id, license_hash, device_id, token, name, size, content_type, state, created_at, expires_at) " +
-    "SELECT ?,?,?,?,?,?,?,'pending',?,? " +
+    "INSERT INTO files (id, license_hash, device_id, token, name, size, content_type, state, created_at, expires_at, burn) " +
+    "SELECT ?,?,?,?,?,?,?,'pending',?,?,? " +
     `WHERE (SELECT COUNT(*) FROM files WHERE ${scope}) < ? ` +
     `AND (SELECT COALESCE(SUM(size), 0) FROM files WHERE ${scope}) + ? <= ?`
-  ).bind(id, hash, auth.device.id, token, sanitizeName(body.name), size, contentType, stamp, expires,
+  ).bind(id, hash, auth.device.id, token, sanitizeName(body.name), size, contentType, stamp, expires, burn,
          hash, hash, stamp, MAX_ACTIVE_FILES_PER_LICENSE,
          hash, hash, stamp, size, MAX_ACTIVE_BYTES_PER_LICENSE).run();
   if (!inserted.meta?.changes) {
@@ -936,6 +942,9 @@ async function createFile(request, env, auth) {
     url: `${env.PUBLIC_BASE}/f/${token}`,
     upload_path: `/v1/files/${id}/content`,
     expires_at: expires,
+    // Echoed so the app only promises "one download" when this server actually honours it.
+    // An older self-hosted server ignores the field and leaves this out.
+    burn: burn === 1,
   });
 }
 
@@ -1115,6 +1124,7 @@ const RECEIVE_PAGE = `<!doctype html>
   var total = 0;
   var filename = "file";
   var sealed = false;
+  var once = false;
 
   function say(text) { noteEl.textContent = text; }
 
@@ -1143,6 +1153,7 @@ const RECEIVE_PAGE = `<!doctype html>
   fetch(url, { headers: { "Range": "bytes=0-3" } }).then(function (response) {
     if (!response.ok && response.status !== 206) throw new Error("gone");
     filename = nameFrom(response.headers.get("content-disposition"));
+    once = response.headers.get("x-mushroom-once") === "1";
     var range = response.headers.get("content-range");
     var slash = range ? range.lastIndexOf("/") : -1;
     total = slash >= 0 ? parseInt(range.slice(slash + 1), 10) : 0;
@@ -1164,7 +1175,10 @@ const RECEIVE_PAGE = `<!doctype html>
   button.addEventListener("click", function () {
     button.disabled = true;
     say("Downloading…");
-    fetch(url).then(function (response) {
+    // The header marks this as the real download, the only request that uses up a one-download link.
+    fetch(url, { headers: { "X-Mushroom-Download": "1" } }).then(function (response) {
+      // A one-download link already used, perhaps by this page a moment ago.
+      if (response.status === 410) throw new Error("used");
       if (!response.ok) throw new Error("gone");
       var length = parseInt(response.headers.get("content-length") || "0", 10) || total;
       // Read the stream rather than awaiting the blob, so a 95 MB file shows progress
@@ -1206,14 +1220,28 @@ const RECEIVE_PAGE = `<!doctype html>
       link.download = filename;
       link.click();
       setTimeout(function () { URL.revokeObjectURL(link.href); }, 60000);
+      if (once) {
+        // The server has spent the link: a second press could only fail.
+        button.hidden = true;
+        say("Saved. It is in your downloads. This link worked only once, so keep the file.");
+        return;
+      }
       say("Saved. It is in your downloads.");
       button.disabled = false;
       button.textContent = "Download again";
     }).catch(function (error) {
       button.disabled = false;
+      if (error && error.message === "used") {
+        button.hidden = true;
+        say("This link was for one download, and it has been used.");
+        return;
+      }
+      if (once) button.hidden = true;
       say(sealed && error && error.name === "OperationError"
         ? "That key does not open this file. Check you copied the whole link."
-        : "That did not finish. Check your connection and try again.");
+        : once
+          ? "That did not finish, and this link worked only once. Ask whoever sent it for a new link."
+          : "That did not finish. Check your connection and try again.");
     });
   });
 })();
@@ -1238,11 +1266,12 @@ function gonePage(message, env) {
 
 async function download(request, env, ctx, token) {
   const row = await env.DB.prepare(
-    "SELECT id, name, size, state, expires_at FROM files WHERE token = ?"
+    "SELECT id, name, size, state, expires_at, burn FROM files WHERE token = ?"
   ).bind(token).first();
 
   if (!row) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
   if (row.state === "deleted") return removedPage(env);
+  if (row.burn === 2) return usedPage(env);
   if (row.state === "expired" || row.expires_at <= now()) return expiredPage(env);
   // Never finished uploading: deliberately indistinguishable from a bad link.
   if (row.state !== "ready") {
@@ -1253,22 +1282,25 @@ async function download(request, env, ctx, token) {
   // fetch, curl, wget, a download manager) sends */* and gets the bytes. One URL serves both,
   // and range support below is untouched.
   if (request.method === "GET" && (request.headers.get("accept") ?? "").includes("text/html")) {
-    return new Response(RECEIVE_PAGE, {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
-        "x-content-type-options": "nosniff",
-        // 'unsafe-inline' is safe here and only here: RECEIVE_PAGE is a constant with no
-        // interpolation. connect-src 'self' keeps anything, key included, from going elsewhere.
-        "content-security-policy":
-          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-          "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-      },
-    });
+    return receivePage();
   }
 
-  const range = request.headers.get("range");
+  let range = request.headers.get("range");
+  // A one-download link. Only the receive page's own download claims it, marked by a header a
+  // link preview or mail scanner never sends: those prefetch with */* or a wide Range and
+  // would otherwise use the link up before the recipient clicks. They get the page instead.
+  // The four-byte probe and HEAD read nothing worth burning. Claimed in one conditional UPDATE
+  // before a byte is sent, so two racing requests cannot both win, and the file is served
+  // whole: honouring ranges would let a client fetch it in pieces from one claim.
+  if (row.burn === 1 && request.method === "GET" && range !== "bytes=0-3") {
+    if (request.headers.get("x-mushroom-download") !== "1") return receivePage();
+    const grace = Math.max(BURN_GRACE_SECONDS, Math.ceil(row.size / BURN_MIN_BYTES_PER_SECOND));
+    const claimed = await env.DB.prepare(
+      "UPDATE files SET burn = 2, expires_at = MIN(expires_at, ?) WHERE id = ? AND state = 'ready' AND burn = 1"
+    ).bind(now() + grace, row.id).run();
+    if (!claimed.meta?.changes) return usedPage(env);
+    range = null;
+  }
   let object;
   try {
     object = await env.FILES.get(`f/${row.id}`, range ? { range: request.headers } : undefined);
@@ -1291,6 +1323,8 @@ async function download(request, env, ctx, token) {
   headers.set("cache-control", "private, no-store");
   headers.set("referrer-policy", "no-referrer");
   headers.set("accept-ranges", "bytes");
+  // Tells the page this link works once, so a failed download doesn't suggest trying again.
+  if (row.burn === 1) headers.set("x-mushroom-once", "1");
 
   // Gated on the request carrying a Range, not just object.range: R2 fills that in for a
   // plain get too, which would turn every download into a 206.
@@ -1306,7 +1340,24 @@ async function download(request, env, ctx, token) {
   return new Response(request.method === "HEAD" ? null : object.body, { status: 200, headers });
 }
 
+function receivePage() {
+  return new Response(RECEIVE_PAGE, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      // 'unsafe-inline' is safe here and only here: RECEIVE_PAGE is a constant with no
+      // interpolation. connect-src 'self' keeps anything, key included, from going elsewhere.
+      "content-security-policy":
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
 const removedPage = (env) => gonePage("This file was removed.", env);
+const usedPage = (env) => gonePage("This link was for one download, and it has been used.", env);
 // Read from TTL_SECONDS, so a self-hoster who shortens it doesn't get a page quoting ours.
 const expiredPage = (env) =>
   gonePage(`This link has expired. Mushroom links last ${Math.round(TTL_SECONDS / 3600)} hours.`, env);
@@ -1316,8 +1367,8 @@ async function listFiles(env, auth) {
   if (blocked) return blocked;
 
   const rows = await env.DB.prepare(
-    "SELECT id, name, size, content_type, token, created_at, expires_at, device_id FROM files " +
-    "WHERE license_hash = ? AND state = 'ready' AND expires_at > ? ORDER BY created_at DESC LIMIT ?"
+    "SELECT id, name, size, content_type, token, created_at, expires_at, device_id, burn FROM files " +
+    "WHERE license_hash = ? AND state = 'ready' AND burn < 2 AND expires_at > ? ORDER BY created_at DESC LIMIT ?"
   ).bind(auth.license.license_hash, now(), MAX_ACTIVE_FILES_PER_LICENSE).all();
 
   const files = (rows.results ?? []).map((row) => ({
@@ -1329,6 +1380,7 @@ async function listFiles(env, auth) {
     created_at: row.created_at,
     expires_at: row.expires_at,
     mine: row.device_id === auth.device.id,
+    burn: row.burn === 1,
   }));
   return reply(200, { files, limits: limits() });
 }

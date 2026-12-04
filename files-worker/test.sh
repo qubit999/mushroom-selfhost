@@ -247,6 +247,33 @@ ID2B=$(printf '%s' "$CREATE2B" | python3 -c 'import json,sys; print(json.load(sy
 want "the same bytes are accepted when sealed" 200 \
   "$(status -X PUT "${AUTH[@]}" -H 'x-mushroom-encrypted: 1' --data-binary @/tmp/mf-fake.png "$BASE/v1/files/$ID2B/content")"
 
+# ---------------------------------------------------------------- burn after first download
+BCREATE=$(curl -s -X POST "${AUTH[@]}" -H 'content-type: application/json' \
+  -d "{\"name\":\"once.pdf\",\"size\":$SIZE,\"content_type\":\"application/pdf\",\"burn\":true}" "$BASE/v1/files")
+BID=$(printf '%s' "$BCREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+BTOKEN=$(printf '%s' "$BCREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')
+grep -q '"burn":true' <<<"$BCREATE" && ok "create confirms a one-download link" || bad "create confirms burn" "$BCREATE"
+grep -q '"burn":false' <<<"$CREATE" && ok "an ordinary link says burn false" || bad "ordinary burn false" "$CREATE"
+curl -s -o /dev/null -X PUT "${AUTH[@]}" --data-binary @/tmp/mf-test.pdf "$BASE/v1/files/$BID/content"
+grep -q '"burn":true' <<<"$(curl -s "${AUTH[@]}" "$BASE/v1/files")" && ok "the list marks it" || bad "list marks burn" "missing"
+want "the page's four-byte probe does not burn it" 206 "$(status -H 'range: bytes=0-3' "$BASE/f/$BTOKEN")"
+want "HEAD does not burn it" 200 "$(status -I "$BASE/f/$BTOKEN")"
+want "a browser opening the page does not burn it" 200 "$(status -H 'accept: text/html' "$BASE/f/$BTOKEN")"
+want "a link preview's plain GET gets the page" 200 "$(status "$BASE/f/$BTOKEN")"
+grep -q '<!doctype html>' /tmp/mf-body && ok "and not the bytes" || bad "preview got bytes" "$(head -c 40 /tmp/mf-body)"
+want "a scanner's wide range gets the page too" 200 "$(status -H 'range: bytes=0-524287' "$BASE/f/$BTOKEN")"
+want "so the page's probe still works afterwards" 206 "$(status -H 'range: bytes=0-3' "$BASE/f/$BTOKEN")"
+grep -qi 'x-mushroom-once: 1' <<<"$(curl -s -D - -o /dev/null -H 'range: bytes=0-3' "$BASE/f/$BTOKEN")" \
+  && ok "the probe tells the page the link works once" || bad "once header" "missing"
+want "the page's download is served whole and burns it" 200 \
+  "$(status -H 'range: bytes=0-15' -H 'x-mushroom-download: 1' "$BASE/f/$BTOKEN")"
+cmp -s /tmp/mf-body /tmp/mf-test.pdf && ok "the one download is the whole file" || bad "one download bytes" "differ"
+want "the second download is 410" 410 "$(status -H 'x-mushroom-download: 1' "$BASE/f/$BTOKEN")"
+grep -q 'one download' /tmp/mf-body && ok "and says the link was used" || bad "used page" "$(head -c 200 /tmp/mf-body)"
+want "the probe is 410 too" 410 "$(status -H 'range: bytes=0-3' "$BASE/f/$BTOKEN")"
+grep -q 'once.pdf' <<<"$(curl -s "${AUTH[@]}" "$BASE/v1/files")" && bad "a used file leaves the list" "still listed" || ok "a used file leaves the list"
+curl -s -o /dev/null -X DELETE "${AUTH[@]}" "$BASE/v1/files/$BID"
+
 # ---------------------------------------------------------------- list and delete
 LIST=$(curl -s "${AUTH[@]}" "$BASE/v1/files")
 grep -q 'report.pdf' <<<"$LIST" && ok "list shows the file" || bad "list shows the file" "$LIST"

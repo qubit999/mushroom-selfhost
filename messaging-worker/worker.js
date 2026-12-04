@@ -20,9 +20,10 @@ const GUMROAD_PRODUCT_IDS = [
 
 
 const MAX_MESSAGE_CHARACTERS = 4000;
-// A sealed box is base64 of nonce + ciphertext + tag: base64 costs 4/3, AES-GCM adds 28 bytes,
-// and a character can be four UTF-8 bytes. Rounded up. It bounds the stored blob, not the text.
-const MAX_CIPHERTEXT_CHARS = Math.ceil((MAX_MESSAGE_CHARACTERS * 4 + 28) * 4 / 3) + 64;
+// A sealed box is base64 of its bytes: base64 costs 4/3 and a character can be four UTF-8 bytes.
+// The overhead is the post-quantum (v2) box's, the larger: "MF2" + key id (7), X-Wing
+// ciphertext (1120), nonce and tag (28). Rounded up. It bounds the stored blob, not the text.
+const MAX_CIPHERTEXT_CHARS = Math.ceil((MAX_MESSAGE_CHARACTERS * 4 + 1155) * 4 / 3) + 64;
 // A send frame's other fields are a few hundred characters; the slack keeps a slightly
 // oversized message on the path that answers `rejected` instead of silence.
 const MAX_FRAME_CHARS = MAX_CIPHERTEXT_CHARS + 4096;
@@ -164,6 +165,42 @@ const isBase64 = (s, maxBytes) =>
 const isPublicKey = (s) => typeof s === "string" && s.length === 44 && /^[A-Za-z0-9+/]{43}=$/.test(s);
 
 const identityFor = (publicKey) => sha256Hex(publicKey);
+
+/// The X-Wing key id a post-quantum box is sealed to, as 8 hex characters, or null for a classic
+/// box. "TUYy" is base64 of the "MF2" marker; the id is the four bytes after it.
+const pqKeyID = (ciphertext) =>
+  typeof ciphertext === "string" && ciphertext.startsWith("TUYy")
+    ? Buffer.from(ciphertext.slice(0, 12), "base64").subarray(3, 7).toString("hex")
+    : null;
+
+/// Whether every live device on an identity holds this X-Wing key, so any of them can open a box
+/// sealed to it. A device that never reported (an old build, an OS without X-Wing) counts as no.
+async function pqReady(env, identityID, keyID) {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n, COUNT(CASE WHEN pq_key_id = ? THEN 1 END) AS ok " +
+    "FROM devices WHERE identity_id = ? AND revoked_at IS NULL"
+  ).bind(keyID, identityID).first();
+  return (row?.n ?? 0) > 0 && row.n === row.ok;
+}
+
+/// The caller's X-Wing key id, or none, and whether its whole identity is now ready. The key
+/// itself never reaches us: friends get it inside a sealed message.
+async function reportPQ(request, env, auth) {
+  if (jsonTooBig(request)) return fail(413, "too_big");
+  let body;
+  try {
+    body = objectBody(await request.json());
+  } catch {
+    return fail(400, "bad_json");
+  }
+  const keyID = body.key_id ?? null;
+  if (keyID !== null && !(typeof keyID === "string" && /^[0-9a-f]{8}$/.test(keyID))) {
+    return fail(400, "bad_key_id");
+  }
+  await env.DB.prepare("UPDATE devices SET pq_key_id = ? WHERE id = ?")
+    .bind(keyID, auth.deviceID).run();
+  return reply(200, { ready: keyID !== null && await pqReady(env, auth.identityID, keyID) });
+}
 
 const limits = () => ({
   // The wire contract this server speaks, for the app to compare against its minimum.
@@ -978,10 +1015,14 @@ async function activateDevice(request, env) {
   // of the inbox as well as D1, like the eviction below: a row left there keeps a live APNs
   // token with a frozen `last_acked_seq` and is pushed to under an id the Mac no longer uses.
   const priorID = typeof body.device_id === "string" ? body.device_id.slice(0, 64) : null;
+  let carriedPQKeyID = null;
   if (priorID) {
     const prior = await env.DB.prepare(
-      "SELECT identity_id FROM devices WHERE id = ? AND license_hash = ? AND revoked_at IS NULL"
+      "SELECT identity_id, pq_key_id FROM devices WHERE id = ? AND license_hash = ? AND revoked_at IS NULL"
     ).bind(priorID, hash).first();
+    // Same identity, same device: its X-Wing key carries over, or every weekly re-activation
+    // would drop the identity out of post-quantum until the app reported again.
+    if (prior && prior.identity_id === identityID) carriedPQKeyID = prior.pq_key_id ?? null;
     if (prior) {
       await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?")
         .bind(stamp, priorID).run();
@@ -997,9 +1038,9 @@ async function activateDevice(request, env) {
     : null;
 
   await env.DB.prepare(
-    "INSERT INTO devices (id, identity_id, license_hash, token_hash, name, created_at, last_seen_at) " +
-    "VALUES (?,?,?,?,?,?,?)"
-  ).bind(id, identityID, hash, await sha256Hex(token), name, stamp, stamp).run();
+    "INSERT INTO devices (id, identity_id, license_hash, token_hash, name, created_at, last_seen_at, pq_key_id) " +
+    "VALUES (?,?,?,?,?,?,?,?)"
+  ).bind(id, identityID, hash, await sha256Hex(token), name, stamp, stamp, carriedPQKeyID).run();
 
   // Past the cap, evict the least-recently-seen Mac rather than refuse: a 409 would strand
   // someone who reinstalled twice, and the evicted Mac re-activates on its next 401. Scoped to
@@ -1589,6 +1630,10 @@ export class UserInbox {
     // Both 403s name their reason; the sender's app shows `blocked` as `not_friends` anyway.
     if (!mine && !friend) return fail(403, "not_friends");
     if (!mine && friend.blocked) return fail(403, "blocked");
+    // A post-quantum box only lands if every device here can open it. The sender re-seals it
+    // classically on this answer, so a device that joined late never sees an unreadable message.
+    const keyID = pqKeyID(ciphertext);
+    if (keyID && !await pqReady(this.env, this.identity(), keyID)) return fail(409, "classic_only");
 
     const stamp = now();
     // A ceiling per sender on what sits here. The send rate alone lets one friend store ~1.8 GB
@@ -2364,6 +2409,7 @@ export default {
 
       if (releasing) return releaseDevice(env, auth);
       if (path === "/v1/devices" && method === "GET") return listDevices(env, auth);
+      if (path === "/v1/devices/pq" && method === "POST") return reportPQ(request, env, auth);
       if (path === "/v1/devices/revoke" && method === "POST") {
         return revokeDevice(request, env, auth);
       }
