@@ -310,7 +310,16 @@ async function main() {
   }
 
   // ---------------------------------------------------------------- removal
-  await post(bobToken, `/v1/friends/${alice}/remove`);
+  // Both times are what lets a client that deleted a friend tell a later re-invite from the
+  // friendship it was ending, instead of removing the re-made one on every connect.
+  const listed = await (await fetch(`${BASE}/v1/friends`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  })).json();
+  want("the friend list says when each friendship began", "number",
+       typeof listed.friends.find((f) => f.peer_id === alice)?.added_at);
+  want("and the server's clock", "number", typeof listed.server_now);
+  const removed = await (await post(bobToken, `/v1/friends/${alice}/remove`)).json();
+  want("a remove says when it took effect", "number", typeof removed.at);
   const afterRemove = await (await fetch(`${BASE}/v1/sync?after=0`, {
     headers: { authorization: `Bearer ${bobToken}` },
   })).json();

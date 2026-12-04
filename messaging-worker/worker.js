@@ -1280,7 +1280,10 @@ const syncMessages = (env, auth, url) =>
 async function friendAction(env, auth, peerID, action) {
   const response = await inboxCall(env, auth.identityID, `/friends/${action}`, { peer: peerID });
   if (!response.ok) return fail(response.status === 404 ? 404 : 503, "try_again");
-  return reply(200, {});
+  // When it took effect, on the clock `added_at` uses. A device that deleted a friend keeps this,
+  // so a friendship listed later with a newer `added_at` reads as a re-invite, not a remove that
+  // never landed.
+  return reply(200, { at: now() });
 }
 
 const registerPush = async (request, env, auth) => {
@@ -1573,11 +1576,15 @@ export class UserInbox {
   ///
   /// Read on every connect, not just after an invite: a Mac asleep when its code was accepted
   /// has no other way to learn, and an unknown friendship silently swallows messages.
+  ///
+  /// `added_at` and `server_now` let a device holding a deleted row tell a re-invite (made after
+  /// its remove landed) from its own remove still pending, and stamp removes that have landed.
   listFriends() {
     return reply(200, {
-      friends: this.rows("SELECT peer, public_key, blocked FROM friends").map((f) => ({
-        peer_id: f.peer, public_key: f.public_key, blocked: !!f.blocked,
+      friends: this.rows("SELECT peer, public_key, blocked, added_at FROM friends").map((f) => ({
+        peer_id: f.peer, public_key: f.public_key, blocked: !!f.blocked, added_at: f.added_at,
       })),
+      server_now: now(),
     });
   }
 
