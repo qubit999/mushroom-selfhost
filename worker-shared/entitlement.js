@@ -225,6 +225,10 @@ export function setappMisconfigured(env) {
 /// cache a code: each Worker spends its own, and a reused one comes back "invalid".
 ///
 /// `SETAPP_API_BASE` is only for pointing the test harness at a stub; production sets nothing.
+// Setapp's API sits behind Cloudflare, which answers 403 with no body to a request without a
+// User-Agent, and a Worker's fetch sends none.
+const SETAPP_USER_AGENT = "mushroom-worker/1";
+
 export async function verifySetappAccess(code, env, fetchImpl = fetch) {
   const base = env.SETAPP_API_BASE ?? "https://vendor-api.setapp.com";
   const verdict = (status, userID = null) => ({ status, userID });
@@ -239,6 +243,7 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
       headers: {
         "content-type": "application/x-www-form-urlencoded",
         accept: "application/json",
+        "user-agent": SETAPP_USER_AGENT,
         authorization: `Basic ${btoa(`${env.SETAPP_CLIENT_ID}:${env.SETAPP_CLIENT_SECRET}`)}`,
       },
       body: new URLSearchParams({ grant_type: "authorization_code_by_setapp_library", code }).toString(),
@@ -249,12 +254,17 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
     if (response.status === 429 || response.status >= 500) return verdict("unreachable");
     if (response.status === 401) return verdict("unreachable");
     if (!response.ok) {
-      // Of the 400s only `invalid_grant` is about the code. `unsupported_grant_type`,
-      // `invalid_request` and `invalid_scope` mean our request is wrong, and telling the
-      // subscriber `bad_license` for that is the §12 mistake again.
-      const error = await response.json().then((b) => b?.error, () => undefined);
-      if (response.status === 400 && error === "invalid_grant") return verdict("invalid");
-      console.error(`setapp token exchange refused: ${response.status} ${error ?? "?"}`);
+      // A bad code is ours to refuse; anything else in a 400 means our request is wrong, and
+      // telling the subscriber `bad_license` for that is the §12 mistake again. Setapp runs
+      // league/oauth2-server, which reports a spent, expired or garbled code as
+      // `invalid_request` with a hint naming the authorization code, not as `invalid_grant`.
+      const body = await response.json().catch(() => ({}));
+      const error = body?.error;
+      const hint = `${body?.hint ?? ""} ${body?.error_description ?? ""}`;
+      const badCode = error === "invalid_grant"
+        || (error === "invalid_request" && /authorization code/i.test(hint));
+      if (response.status === 400 && badCode) return verdict("invalid");
+      console.error(`setapp token exchange refused: ${response.status} ${error ?? "?"}: ${hint.trim()}`);
       return verdict("unreachable");
     }
     const body = await response.json();
@@ -266,7 +276,7 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
 
   const authed = (path) => fetchImpl(`${base}/resource/v1${path}`, {
     method: path === "/userinfo" ? "GET" : "POST",
-    headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+    headers: { authorization: `Bearer ${token}`, accept: "application/json", "user-agent": SETAPP_USER_AGENT },
   });
 
   let userID;

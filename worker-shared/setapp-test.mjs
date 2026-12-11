@@ -87,6 +87,10 @@ console.log("failure map");
 // client gets `bad_license` and doesn't latch it (a fresh code is one launch away).
 eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: { error: "invalid_grant" } } })),
    { status: "invalid", userID: null }, "a consumed code is invalid, not unreachable");
+// league/oauth2-server's spelling of a bad code (Setapp's server): invalid_request plus a hint.
+eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: {
+  error: "invalid_request", hint: "Cannot decrypt the authorization code" } } })),
+   { status: "invalid", userID: null }, "invalid_request about the authorization code is a bad code");
 // Any other 400 is our request being wrong, which must not read as a bad licence.
 for (const error of ["unsupported_grant_type", "invalid_request", "invalid_scope", undefined]) {
   eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: error ? { error } : {} } })),
@@ -137,6 +141,7 @@ console.log("request shape");
   });
   eq(seen.headers["content-type"], "application/x-www-form-urlencoded", "token body is form-encoded");
   eq(seen.headers.authorization, `Basic ${btoa("id:secret")}`, "client id and secret go as HTTP Basic");
+  eq(typeof seen.headers["user-agent"], "string", "a User-Agent is sent: Setapp's edge 403s requests without one");
   eq(Object.fromEntries(new URLSearchParams(seen.body)),
      { grant_type: "authorization_code_by_setapp_library", code: "C0DE" },
      "framework codes use their own grant type, and the secret is not in the body");
