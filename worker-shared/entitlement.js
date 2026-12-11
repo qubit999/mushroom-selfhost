@@ -210,6 +210,10 @@ export function setappMisconfigured(env) {
   return !env.SETAPP_CLIENT_ID || !env.SETAPP_CLIENT_SECRET;
 }
 
+// Setapp's API sits behind Cloudflare, which answers 403 with no body to a request without a
+// User-Agent, and a Worker's fetch sends none.
+const SETAPP_USER_AGENT = "mushroom-worker/1";
+
 /// Exchange a Setapp authorization code for the answer to one question: may this person use our
 /// app right now?
 ///
@@ -225,10 +229,6 @@ export function setappMisconfigured(env) {
 /// cache a code: each Worker spends its own, and a reused one comes back "invalid".
 ///
 /// `SETAPP_API_BASE` is only for pointing the test harness at a stub; production sets nothing.
-// Setapp's API sits behind Cloudflare, which answers 403 with no body to a request without a
-// User-Agent, and a Worker's fetch sends none.
-const SETAPP_USER_AGENT = "mushroom-worker/1";
-
 export async function verifySetappAccess(code, env, fetchImpl = fetch) {
   const base = env.SETAPP_API_BASE ?? "https://vendor-api.setapp.com";
   const verdict = (status, userID = null) => ({ status, userID });
@@ -261,8 +261,11 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
       const body = await response.json().catch(() => ({}));
       const error = body?.error;
       const hint = `${body?.hint ?? ""} ${body?.error_description ?? ""}`;
+      // "Authorization code was not issued to this client" names the code too, but it means the
+      // app's client id and ours differ: our deploy, never the subscriber's licence.
       const badCode = error === "invalid_grant"
-        || (error === "invalid_request" && /authorization code/i.test(hint));
+        || (error === "invalid_request" && /authorization code/i.test(hint)
+            && !/not issued to this client/i.test(hint));
       if (response.status === 400 && badCode) return verdict("invalid");
       console.error(`setapp token exchange refused: ${response.status} ${error ?? "?"}: ${hint.trim()}`);
       return verdict("unreachable");

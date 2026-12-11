@@ -91,6 +91,10 @@ eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400,
 eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: {
   error: "invalid_request", hint: "Cannot decrypt the authorization code" } } })),
    { status: "invalid", userID: null }, "invalid_request about the authorization code is a bad code");
+// A code minted for another client id means the app and the Worker disagree: our deploy.
+eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: {
+  error: "invalid_request", hint: "Authorization code was not issued to this client" } } })),
+   { status: "unreachable", userID: null }, "a code for another client id is our problem, not a bad licence");
 // Any other 400 is our request being wrong, which must not read as a bad licence.
 for (const error of ["unsupported_grant_type", "invalid_request", "invalid_scope", undefined]) {
   eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: error ? { error } : {} } })),
@@ -131,8 +135,8 @@ eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 401 
    { status: "unreachable", userID: null }, "token 401 invalid_client is our problem");
 
 console.log("request shape");
-// The stub above ignores what was sent, which hid a JSON body and the wrong grant type: the real
-// endpoint refuses both. Pinned to docs.setapp.com/reference/post_token.
+// The stub above ignores what was sent, so the request shape the real endpoint insists on is
+// pinned here, to docs.setapp.com/reference/post_token.
 {
   let seen;
   await verifySetappAccess("C0DE", env, async (url, init) => {
