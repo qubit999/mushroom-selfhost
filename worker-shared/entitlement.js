@@ -231,20 +231,32 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
 
   let token;
   try {
+    // Per their OpenAPI spec (docs.setapp.com/reference/post_token): form-encoded, client id and
+    // secret as HTTP Basic, and a grant type of its own for codes from the framework. Plain
+    // `authorization_code` is for Sign in with Setapp codes and refuses ours.
     const response = await fetchImpl(`${base}/auth/v1/token`, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        code,
-        client_id: env.SETAPP_CLIENT_ID,
-        client_secret: env.SETAPP_CLIENT_SECRET,
-      }),
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+        authorization: `Basic ${btoa(`${env.SETAPP_CLIENT_ID}:${env.SETAPP_CLIENT_SECRET}`)}`,
+      },
+      body: new URLSearchParams({ grant_type: "authorization_code_by_setapp_library", code }).toString(),
     });
-    // 4xx means a bad code, which retrying won't fix; 5xx and 429 are Setapp having a moment.
-    // The client latches one and not the other.
+    // 400 means a bad code, which retrying won't fix; 5xx and 429 are Setapp having a moment.
+    // The client latches one and not the other. 401 is `invalid_client`: our id or secret, never
+    // the subscriber's licence (§12), so it's unreachable like the scope errors below.
     if (response.status === 429 || response.status >= 500) return verdict("unreachable");
-    if (!response.ok) return verdict("invalid");
+    if (response.status === 401) return verdict("unreachable");
+    if (!response.ok) {
+      // Of the 400s only `invalid_grant` is about the code. `unsupported_grant_type`,
+      // `invalid_request` and `invalid_scope` mean our request is wrong, and telling the
+      // subscriber `bad_license` for that is the §12 mistake again.
+      const error = await response.json().then((b) => b?.error, () => undefined);
+      if (response.status === 400 && error === "invalid_grant") return verdict("invalid");
+      console.error(`setapp token exchange refused: ${response.status} ${error ?? "?"}`);
+      return verdict("unreachable");
+    }
     const body = await response.json();
     token = body?.access_token;
     if (typeof token !== "string" || !token) return verdict("invalid");

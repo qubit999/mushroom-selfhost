@@ -85,8 +85,13 @@ eq(await verifySetappAccess("CODE", env, stub({
 console.log("failure map");
 // A spent or expired code. 4xx on the exchange means a bad code that no retry fixes, so the
 // client gets `bad_license` and doesn't latch it (a fresh code is one launch away).
-eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400 } })),
+eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: { error: "invalid_grant" } } })),
    { status: "invalid", userID: null }, "a consumed code is invalid, not unreachable");
+// Any other 400 is our request being wrong, which must not read as a bad licence.
+for (const error of ["unsupported_grant_type", "invalid_request", "invalid_scope", undefined]) {
+  eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 400, body: error ? { error } : {} } })),
+     { status: "unreachable", userID: null }, `token 400 ${error ?? "with no error field"} is our problem`);
+}
 
 eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 503 } })),
    { status: "unreachable", userID: null }, "vendor 5xx is transient");
@@ -116,6 +121,26 @@ eq(await verifySetappAccess("CODE", env, stub({
   "/auth/v1/token": token,
   "/resource/v1/userinfo": { status: 200, body: { data: { id: 1.5 } } },
 })), { status: "invalid", userID: null }, "an id we cannot canonicalise stops before the access call");
+
+// Our client id or secret is wrong: that's our deploy, never a bad licence.
+eq(await verifySetappAccess("CODE", env, stub({ "/auth/v1/token": { status: 401 } })),
+   { status: "unreachable", userID: null }, "token 401 invalid_client is our problem");
+
+console.log("request shape");
+// The stub above ignores what was sent, which hid a JSON body and the wrong grant type: the real
+// endpoint refuses both. Pinned to docs.setapp.com/reference/post_token.
+{
+  let seen;
+  await verifySetappAccess("C0DE", env, async (url, init) => {
+    seen ??= init;
+    throw new Error("stop after the token call");
+  });
+  eq(seen.headers["content-type"], "application/x-www-form-urlencoded", "token body is form-encoded");
+  eq(seen.headers.authorization, `Basic ${btoa("id:secret")}`, "client id and secret go as HTTP Basic");
+  eq(Object.fromEntries(new URLSearchParams(seen.body)),
+     { grant_type: "authorization_code_by_setapp_library", code: "C0DE" },
+     "framework codes use their own grant type, and the secret is not in the body");
+}
 
 // A network fault, not an HTTP answer.
 eq(await verifySetappAccess("CODE", env, async () => { throw new Error("offline"); }),
