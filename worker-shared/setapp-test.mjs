@@ -51,7 +51,10 @@ eq(setappUserID("9007199254740993"), "9007199254740993", "an id past 2^53 surviv
 eq(setappUserID(1.5), null, "a float is refused rather than rounded");
 eq(setappUserID(9007199254740993), null, "an unsafe integer is refused, not silently rounded");
 eq(setappUserID(""), null, "empty is refused");
-eq(setappUserID("abc"), null, "non-numeric is refused");
+eq(setappUserID("8f14e45f-ceea-467a-9575-7d6f4c3a1b2e"), "8f14e45f-ceea-467a-9575-7d6f4c3a1b2e", "an opaque id is kept exactly");
+eq(setappUserID(" AbC "), "AbC", "an opaque id is trimmed but never case-folded");
+eq(setappUserID("a\nb"), null, "control characters are refused");
+eq(setappUserID("x".repeat(257)), null, "an absurdly long id is refused");
 eq(setappUserID(null), null, "null is refused");
 eq(setappUserID({ id: 1 }), null, "an object is refused");
 

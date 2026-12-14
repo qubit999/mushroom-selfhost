@@ -266,13 +266,19 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
       const badCode = error === "invalid_grant"
         || (error === "invalid_request" && /authorization code/i.test(hint)
             && !/not issued to this client/i.test(hint));
-      if (response.status === 400 && badCode) return verdict("invalid");
+      if (response.status === 400 && badCode) {
+        console.error(`setapp token exchange: bad code: ${error ?? "?"}: ${hint.trim()}`);
+        return verdict("invalid");
+      }
       console.error(`setapp token exchange refused: ${response.status} ${error ?? "?"}: ${hint.trim()}`);
       return verdict("unreachable");
     }
     const body = await response.json();
     token = body?.access_token;
-    if (typeof token !== "string" || !token) return verdict("invalid");
+    if (typeof token !== "string" || !token) {
+      console.error("setapp token exchange: 200 with no access_token");
+      return verdict("invalid");
+    }
   } catch {
     return verdict("unreachable");
   }
@@ -291,10 +297,16 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
     // answer 403 `bad_license` and tell a paying subscriber their licence is bad, which §12
     // forbids.
     if (response.status === 401 || response.status === 403) return verdict("unreachable");
-    if (!response.ok) return verdict("invalid");
+    if (!response.ok) {
+      console.error(`setapp userinfo: ${response.status}`);
+      return verdict("invalid");
+    }
     const body = await response.json();
     userID = setappUserID(body?.data?.id);
-    if (!userID) return verdict("invalid");
+    if (!userID) {
+      console.error(`setapp userinfo: no usable id (${typeof body?.data?.id})`);
+      return verdict("invalid");
+    }
   } catch {
     return verdict("unreachable");
   }
@@ -305,8 +317,12 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
     // A 403 is our scope problem, not the user's. Unreachable, not a refusal, so a misconfigured
     // deploy can't tell a paying subscriber they've lapsed (§12).
     if (response.status === 401 || response.status === 403) return verdict("unreachable");
-    if (!response.ok) return verdict("invalid");
+    if (!response.ok) {
+      console.error(`setapp application/access: ${response.status}`);
+      return verdict("invalid");
+    }
     const body = await response.json();
+    if (body?.data?.granted !== true) console.error(`setapp application/access: granted ${body?.data?.granted}`);
     return body?.data?.granted === true ? verdict("active", userID) : verdict("refused");
   } catch {
     return verdict("unreachable");
@@ -320,12 +336,18 @@ export async function verifySetappAccess(code, env, fetchImpl = fetch) {
 /// and their Friends identity is refused as someone else's. A number is accepted only as a safe
 /// integer, written back in the one spelling this function produces.
 ///
-/// Anything else (float, huge number, object, empty string) is rejected: a hash is forever, and
-/// guessing at an unseen shape is how the wrong one gets baked in.
+/// Their docs type the id as a string, and real ones aren't all digits (seen 2026-12-14: refusing
+/// them refused every Setapp user). So any other string is an opaque id, kept exactly as sent:
+/// case folding or other tidying could merge two people onto one licence. Digits keep their one
+/// spelling, as above.
+///
+/// Anything else (float, huge number, object, empty or control characters) is rejected: a hash is
+/// forever, and guessing at an unseen shape is how the wrong one gets baked in.
 export function setappUserID(raw) {
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    return /^[0-9]+$/.test(trimmed) ? String(BigInt(trimmed)) : null;
+    if (/^[0-9]+$/.test(trimmed)) return String(BigInt(trimmed));
+    return trimmed.length > 0 && trimmed.length <= 256 && !/[\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : null;
   }
   if (typeof raw === "number") {
     return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
