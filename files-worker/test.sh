@@ -502,7 +502,7 @@ want "and it says setapp_unconfigured"         "setapp_unconfigured" \
 both_json='{"setapp_code":"C","license_key":"K","device_name":"t"}'
 want "setapp plus a key is 400"                400 \
   "$(status -X POST -H 'content-type: application/json' -d "$both_json" "$BASE/v1/devices/activate")"
-big_json='{"setapp_code":"'"$(head -c 600 /dev/zero | tr '\0' 'x')"'","device_name":"t"}'
+big_json='{"setapp_code":"'"$(head -c 4100 /dev/zero | tr '\0' 'x')"'","device_name":"t"}'
 want "oversize setapp_code is 400"             400 \
   "$(status -X POST -H 'content-type: application/json' -d "$big_json" "$BASE/v1/devices/activate")"
 

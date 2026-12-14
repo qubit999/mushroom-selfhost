@@ -599,7 +599,9 @@ async function activateDevice(request, env) {
   // Exactly one of the three. Silently picking a winner is how one build ends up
   // authenticating as somebody else's licence.
   if ([key, jws, setappCode].filter(Boolean).length !== 1) return fail(400, "bad_request");
-  if (setappCode && setappCode.length > 512) return fail(400, "bad_request");
+  // Setapp's codes are encrypted OAuth payloads, 846 characters on 2026-12-14; 512 refused every one
+  // with a 400 before Setapp was asked. The cap only keeps junk out of the exchange.
+  if (setappCode && setappCode.length > 4096) return fail(400, "bad_request");
   if (key && key.length > 100) return fail(400, "bad_request");
   if (jws && jws.length > MAX_APP_TRANSACTION_CHARS) return fail(400, "bad_request");
   if (subJWS && subJWS.length > MAX_APP_TRANSACTION_CHARS) return fail(400, "bad_request");

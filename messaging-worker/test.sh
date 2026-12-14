@@ -440,8 +440,12 @@ json='{"public_key":"'"$PROBE_KEY"'","device_name":"P","setapp_code":"C","licens
 want "two credentials at once is refused"     "400" "$(activate "$json")"
 json='{"public_key":"'"$PROBE_KEY"'","device_name":"P"}'
 want "no credential at all is refused"        "400" "$(activate "$json")"
-json='{"public_key":"'"$PROBE_KEY"'","device_name":"P","setapp_code":"'"$(printf 'x%.0s' $(seq 600))"'"}'
+json='{"public_key":"'"$PROBE_KEY"'","device_name":"P","setapp_code":"'"$(printf 'x%.0s' $(seq 4100))"'"}'
 want "an oversized code is refused"           "400" "$(activate "$json")"
+# A real Setapp code is 846 characters: it must reach the Setapp branch, which answers 503
+# here because the local dev has no SETAPP_CLIENT_ID.
+json='{"public_key":"'"$PROBE_KEY"'","device_name":"P","setapp_code":"'"$(printf 'x%.0s' $(seq 846))"'"}'
+want "a real-length Setapp code is not refused" "503" "$(activate "$json")"
 python3 -c 'print("{\"license_key\":\"" + "A" * 70000 + "\"}")' > "$BODY.huge"
 want "an oversized body is refused unparsed"  "413" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
