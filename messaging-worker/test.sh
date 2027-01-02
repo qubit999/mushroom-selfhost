@@ -357,11 +357,21 @@ status -X POST "${A[@]}" "$BASE/v1/devices/revoke" -H 'content-type: application
   -d '{"device_id":"nope"}' >/dev/null
 want "an unknown device is refused"         "not_found" "$(code)"
 
+# A code Bob's Mac made while it was still signed in, redeemed below.
+status -X POST "${B[@]}" "$BASE/v1/link" >/dev/null
+BOB_CODE="$(field code)"
+
 # The real thing: Alice signs Bob's Mac out.
 want "revoking a peer device succeeds"      "200" "$(status -X POST "${A[@]}" "$BASE/v1/devices/revoke" -H 'content-type: application/json' -d '{"device_id":"dev-bob"}')"
 want "the revoked device cannot call"       "401" "$(status -X POST "${B[@]}" "$BASE/v1/invites")"
 status "${A[@]}" "$BASE/v1/devices" >/dev/null
 want "and it is off the list"               "1" "$(devices 'len(d["devices"])')"
+# A pairing code outlives the token that made it, so a signed-out device could walk back in with one.
+json='{"public_key":"'"$ALICE_KEY"'","device_name":"Back Again","link_code":"'"$BOB_CODE"'"}'
+want "nor can it return with its own code"  "403" \
+  "$(status -X POST -H 'content-type: application/json' -d "$json" "$BASE/v1/devices/activate")"
+want "because the code is dead"             "bad_license" "$(code)"
+d1 "DELETE FROM devices WHERE name = 'Back Again';"
 
 # Put Bob back, so anything added later doesn't depend on test order.
 d1 "UPDATE devices SET revoked_at = NULL WHERE id = 'dev-bob';"

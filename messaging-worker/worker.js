@@ -1149,6 +1149,10 @@ async function revokeDevice(request, env, auth) {
   // Out of the inbox as well as D1, like the eviction in `activateDevice`: a row left there keeps
   // a live APNs token and every later message pushes to a device that can't connect.
   await inboxCall(env, row.identity_id, "/devices/remove", { device: target }).catch(() => {});
+  // And every pairing code of this licence: one the device made while signed in would let it back
+  // in for ten minutes. A code doesn't record who made it, so a phone pairing right now needs a
+  // new one.
+  await env.DB.prepare("DELETE FROM link_codes WHERE license_hash = ?").bind(auth.licenseHash).run();
   console.log(`device revoked by peer device=${target}`);
   return reply(200, {});
 }
@@ -1686,8 +1690,8 @@ export class UserInbox {
       "INSERT OR IGNORE INTO messages (msg_id, peer, ciphertext, sent_at, created_at) " +
       "VALUES (?,?,?,?,?)", msgID, from, ciphertext, sent, stamp);
 
-    // New or duplicate, answer with its seq, so a retry gets the original's number rather than
-    // an error and sending is idempotent for the sender too.
+    // New or duplicate, it goes out under its seq, so a retry keeps the original's number and
+    // sending is idempotent for the sender too.
     const row = this.one("SELECT seq FROM messages WHERE msg_id = ?", msgID);
     if (!row) return fail(500, "not_stored");
 
@@ -1731,7 +1735,7 @@ export class UserInbox {
     }
     // Without APNs, or for our own message, nothing above armed anything.
     await this.armRetention();
-    return reply(200, { seq: row.seq });
+    return reply(200, {});
   }
 
   async relayTyping({ from }) {
@@ -1932,7 +1936,6 @@ export class UserInbox {
     // and the sick inbox closes it again: a loop for as long as the peer is unwell.
     // `try_again` is honest, and the client already shows it.
     let response;
-    let seq;
     try {
       const payload = {
         msg_id: msgID, from: this.identity(), ciphertext,
@@ -1949,11 +1952,12 @@ export class UserInbox {
         const code = body.code === "blocked" ? "not_friends" : (body.code ?? "try_again");
         return socket.send(JSON.stringify({ t: "rejected", msg_id: msgID, code }));
       }
-      ({ seq } = await response.json());
     } catch {
       return socket.send(JSON.stringify({ t: "rejected", msg_id: msgID, code: "try_again" }));
     }
-    socket.send(JSON.stringify({ t: "accepted", msg_id: msgID, seq }));
+    // Always 0: the real number counts the recipient's whole inbox, so a friend could read off how
+    // much everyone else writes them. The apps ignore it but drop an `accepted` without one.
+    socket.send(JSON.stringify({ t: "accepted", msg_id: msgID, seq: 0 }));
   }
 
   /// The recipient telling us how far they have stored.

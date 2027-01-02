@@ -174,14 +174,16 @@ META="$STATE/v3/do/mushroom-messaging-UserInbox/metadata.sqlite"
 # Assert the table is readable before trusting its count. Otherwise a workerd layout bump
 # (v3 -> v4), a renamed table or a moved namespace makes sqlite3 fail, `${ALARMS:-0}` becomes 0,
 # and this file's scenario reports ok forever while asserting nothing.
-if ! sqlite3 "$META" "SELECT COUNT(*) FROM _cf_ALARM;" >/dev/null 2>&1; then
+if ! sqlite3 "$META" "SELECT COUNT(actor_name) FROM _cf_ALARM;" >/dev/null 2>&1; then
   printf '  \033[31mFAIL\033[0m cannot read _cf_ALARM at %s: this suite would pass vacuously\n' "$META"
   exit 1
 fi
 # The slot holds a push alarm (due within the hour) or a parked expiry alarm (a day or more
-# out, `armRetention`), never both. scheduled_time is nanoseconds.
+# out, `armRetention`), never both. scheduled_time is nanoseconds. The rate limiter's objects
+# (`rate:` names) arm one cleanup alarm of their own within the hour, which is not a push.
 ALARMS=$(sqlite3 "$META" \
-  "SELECT COUNT(*) FROM _cf_ALARM WHERE scheduled_time/1000000 < $NOW_MS + 3600000;" 2>/dev/null)
+  "SELECT COUNT(*) FROM _cf_ALARM WHERE actor_name NOT LIKE 'rate:%'
+   AND scheduled_time/1000000 < $NOW_MS + 3600000;" 2>/dev/null)
 RETAIN=$(sqlite3 "$META" \
   "SELECT COUNT(*) FROM _cf_ALARM WHERE scheduled_time/1000000 > $NOW_MS + 86400000;" 2>/dev/null)
 # Same readability rule as above: an unexpanded glob, renamed table or missing sqlite3 gives an
@@ -205,7 +207,7 @@ fi
 # How far out the next push attempt is, in seconds.
 NEXT_IN=$(sqlite3 "$META" \
   "SELECT CAST((MIN(scheduled_time)/1000000 - $NOW_MS)/1000 AS INT) FROM _cf_ALARM
-   WHERE scheduled_time/1000000 < $NOW_MS + 3600000;" 2>/dev/null)
+   WHERE actor_name NOT LIKE 'rate:%' AND scheduled_time/1000000 < $NOW_MS + 3600000;" 2>/dev/null)
 STORED=0
 for f in "$STATE"/v3/do/mushroom-messaging-UserInbox/*.sqlite; do
   [ "$(basename "$f")" = "metadata.sqlite" ] && continue

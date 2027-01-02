@@ -132,7 +132,10 @@ async function main() {
   a.send({ t: "send", msg_id: "m1", peer_id: await bobIdentity(), ciphertext: sealed("hello"),
            sent_at: Math.floor(Date.now() / 1000) });
   const accepted1 = await a.next("accepted");
-  want("sender gets a sequence back", "m1", accepted1.msg_id);
+  want("sender hears it was accepted", "m1", accepted1.msg_id);
+  // The recipient's inbox counter would tell a friend how many messages everyone else sent. The field itself
+  // stays, because the apps drop an `accepted` without a number.
+  want("and not how full the recipient's inbox is", 0, accepted1.seq);
 
   const arrived = await b.next("message");
   want("recipient gets the message", "m1", arrived.message.msg_id);
@@ -144,9 +147,9 @@ async function main() {
   // ---------------------------------------------------------------- dedup
   a.send({ t: "send", msg_id: "m1", peer_id: await bobIdentity(), ciphertext: sealed("hello"),
            sent_at: Math.floor(Date.now() / 1000) });
-  const accepted2 = await a.next("accepted");
-  want("a retry gets the SAME sequence, not a second message",
-       accepted1.seq, accepted2.seq);
+  want("a retry is accepted too", "m1", (await a.next("accepted")).msg_id);
+  want("a retry keeps the SAME sequence, not a second message",
+       arrived.message.seq, (await b.next("message")).message.seq);
 
   const sync = await (await fetch(`${BASE}/v1/sync?after=0`, {
     headers: { authorization: `Bearer ${bobToken}` },
@@ -154,7 +157,7 @@ async function main() {
   want("stored exactly once", 1, sync.messages.length);
 
   // ---------------------------------------------------------------- delivered
-  b.send({ t: "ack", seq: accepted1.seq });
+  b.send({ t: "ack", seq: arrived.message.seq });
   try {
     const delivered = await a.next("delivered");
     want("ack turns into a delivered receipt", "m1", delivered.msg_id);
